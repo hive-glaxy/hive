@@ -3,12 +3,12 @@ name: loom
 on:
   push:
     paths:
-      - "src/loom/**"
+      - "loom/**"
       - "build.sbt"
       - ".github/workflows/loom.yml"
   pull_request:
     paths:
-      - "src/loom/**"
+      - "loom/**"
       - "build.sbt"
       - ".github/workflows/loom.yml"
 
@@ -31,4 +31,4 @@ jobs:
       - name: unit and simulation tests (loom/v2 CHI caliber)
         run: sbt -J-Xmx6G -batch "testOnly loom.*"
       - name: CI matrix (v2 examples, CHI tops)
-        run: ./src/loom/scripts/ci_matrix.sh
+        run: ./loom/scripts/ci_matrix.sh

@@ -4,20 +4,20 @@
 末级缓存与片上互连分别实现为独立模块，配套权威规格文档、行为测试与 CIRCT 发射的 SystemVerilog。
 另含一个纯 Python 的性能建模框架，用于在 RTL 之前评估模型映射与 roofline 上界。
 
-单根 `build.sbt` 聚合全部模块，共享 `src/utils` 公共库。
+单根 `build.sbt` 聚合全部模块，共享 `utils` 公共库。
 
 ## 模块一览
 
 | 模块 | 路径 | 内容 | 规格入口 |
 |---|---|---|---|
-| Queen | `src/queen` | DSA 命令派发前端 + Scheduler：RISC-V `custom-0` 扩展解码、GEMM/DMA/SCHED 三端点分流、同步资源（event/timeline）、fault、flush 恢复、QRD 异步读回 | `src/queen/doc/spec.md`、`queenISA.md`、`queenHarewareInterface.md` |
-| WorkerBee | `src/workerbee` | 脉动阵列 GEMM 引擎（Queen 的 GEMM 设备） | `src/workerbee/doc/spec.md` |
-| ForagerBee | `src/foragerbee` | 多引擎多维张量 DMA（Queen 的 DMA 设备）：COPY/TRANSPOSE/PERMUTE/IM2COL/SCATTER/GATHER/TILE2LINEAR 及浮点转换与 MX 量化 | `src/foragerbee/doc` |
-| LLC | `src/llc` | 末级缓存：AXI4 CPU slave + AXI4 内存 master + AxiLite4 控制口，含流水线、MSHR、写回与写合并缓冲 | `src/llc/doc` |
-| Loom | `src/loom` | CHI 拓扑编译器与验证套件：JSON IR → Chisel RTL，附 GUI 编辑器、SystemVerilog 形式化抽象与 CI 脚本 | `src/loom/doc` |
-| GingerCat | `src/gingercat` | 由 NaxRiscv（SpinalHDL）移植的 RISC-V 核，**进行中**：`build.sbt` 当前只纳入 `riscv`/`compat`/`regfile`/`fetch` | — |
+| Queen | `queen` | DSA 命令派发前端 + Scheduler：RISC-V `custom-0` 扩展解码、GEMM/DMA/SCHED 三端点分流、同步资源（event/timeline）、fault、flush 恢复、QRD 异步读回 | `queen/doc/spec.md`、`queenISA.md`、`queenHarewareInterface.md` |
+| WorkerBee | `workerbee` | 脉动阵列 GEMM 引擎（Queen 的 GEMM 设备） | `workerbee/doc/spec.md` |
+| ForagerBee | `foragerbee` | 多引擎多维张量 DMA（Queen 的 DMA 设备）：COPY/TRANSPOSE/PERMUTE/IM2COL/SCATTER/GATHER/TILE2LINEAR 及浮点转换与 MX 量化 | `foragerbee/doc` |
+| LLC | `llc` | 末级缓存：AXI4 CPU slave + AXI4 内存 master + AxiLite4 控制口，含流水线、MSHR、写回与写合并缓冲 | `llc/doc` |
+| Loom | `loom` | CHI 拓扑编译器与验证套件：JSON IR → Chisel RTL，附 GUI 编辑器、SystemVerilog 形式化抽象与 CI 脚本 | `loom/doc` |
+| GingerCat | `gingercat` | 由 NaxRiscv（SpinalHDL）移植的 RISC-V 核，**进行中**：`build.sbt` 当前只纳入 `riscv`/`compat`/`regfile`/`fetch` | — |
 | Hive | `src/hive` | NPU 权威规格文档 + 纯 Python 性能建模框架 `model_eval`（frontend → L0 roofline → L1 映射排程） | `src/hive/doc` |
-| utils | `src/utils` | 公共库：`Stream`（SpinalHDL 风格 Flow/Stream 原语）、`bus`（amba4 / Tilelink / regif / misc） | — |
+| utils | `utils` | 公共库：`Stream`（SpinalHDL 风格 Flow/Stream 原语）、`bus`（amba4 / Tilelink / regif / misc） | — |
 
 Queen 是设备无关的派发前端：WorkerBee 与 ForagerBee 作为它的两个设备，须遵守
 `queenHarewareInterface.md` 定义的统一端点协议，而不是各自的原生接口。
@@ -34,13 +34,13 @@ Queen 是设备无关的派发前端：WorkerBee 与 ForagerBee 作为它的两�
 ```bash
 sbt Test/compile                        # 全仓编译
 sbt "testOnly Queen*"                   # 按模块跑测试
-sbt "runMain QueenElaborate"            # 发射 RTL 到 src/queen/verilog
+sbt "runMain QueenElaborate"            # 发射 RTL 到 queen/verilog
 sbt "runMain WorkerBeeElaborate"
 sbt "runMain ForagerBeeElaborate"
 sbt "runMain LlcElaborate"
 ```
 
-Loom 另有 CLI 与 GUI 入口，见 `src/loom/scala/main/loom/LoomMain.scala` 与 `src/loom/scripts`。
+Loom 另有 CLI 与 GUI 入口，见 `loom/scala/main/loom/LoomMain.scala` 与 `loom/scripts`。
 Hive 的建模框架是 Python 包，测试在 `src/hive/model_eval/tests`。
 
 ## 本机环境硬约束

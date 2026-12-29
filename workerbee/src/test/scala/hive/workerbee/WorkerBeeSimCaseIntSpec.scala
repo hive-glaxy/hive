@@ -1,0 +1,466 @@
+package hive.workerbee
+
+import hive.queen._
+
+/** WorkerBeeSimCaseIntSpec -- INT8/INT4 end-to-end GEMM verification suite.
+  *
+  * WbFusionMacInt dual-lane (INT8) and quad-lane (INT4) packed MAC with
+  * elemsPerLane = 2 / 4 respectively.
+  *
+  * Output format: INT32 (direct truncation of 40-bit accumulator lower 32 bits;
+  * no rounding, no FTZ; golden = exact integer sum).
+  *
+  * loadWMode: packed INT formats (INT8 elemsPerLane=2, INT4 elemsPerLane=4)
+  * require loadWMode=1 (transposed B, N*K layout), the same architectural
+  * constraint as MX formats (errCode 4). In loadWMode=0 the B DMA address
+  * stepping (bRowOff = N*elemBytes) causes overlapping reads that don't
+  * correctly pack elemsPerLane consecutive K elements into each 16-bit lane.
+  * The hardware lacks an errCode check for INT+loadWMode=0 (unlike MX which
+  * has errCode 4).
+  *
+  * Infrastructure: reuses WbDebugModel.Plan for memory image, golden model and
+  * address sequences; INT comparison uses an exact-match path.
+  */
+
+import chisel3._
+import chisel3.simulator.scalatest._
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import java.nio.file._
+import scala.collection.mutable
+
+class WorkerBeeSimCaseIntSpec extends AnyFlatSpec with Matchers with ChiselSim
+    with WbAlwaysFstSim with WbStatusPollApi {
+  import WbDebugModel._
+
+  private val TAG = "INT-E2E"
+  private val SUITE = "WorkerBeeSimCaseIntSpec"
+
+  private val cfg = WorkerBeeConfig(
+    arrayN = 16, arrayM = 16,       // totalN = 16
+    aW = 16, bW = 16, cW = 40,
+    // Default supportedFmts = {INT8, INT4, MXE4M3, MXE5M2, MXE2M1, FP8E4M3, FP8E5M2}
+    aBufferDepth = 2048, bBufferDepth = 2048, cBufferDepth = 2048,
+    scaleBufferDepth = 64
+  )
+
+  behavior of "WorkerBee INT GEMM"
+
+
+  it should "run INT8 single kTile M=32 N=16 K=32 loadW=1" in {
+    runIntGemm(m = 32, n = 16, k = 32,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT8, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 42L,
+      hint = "int8-single-kTile-loadW1")
+  }
+
+  it should "run INT8 multi kTile M=32 N=16 K=64 loadW=1" in {
+    runIntGemm(m = 32, n = 16, k = 64,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT8, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 43L,
+      hint = "int8-multi-kTile-loadW1")
+  }
+
+  it should "run INT4 single kTile M=32 N=16 K=64 loadW=1" in {
+    runIntGemm(m = 32, n = 16, k = 64,
+      aFmt = DataFormat.INT4, bFmt = DataFormat.INT4, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 44L,
+      hint = "int4-single-kTile-loadW1")
+  }
+
+  it should "run INT4 multi kTile M=32 N=16 K=128 loadW=1" in {
+    runIntGemm(m = 32, n = 16, k = 128,
+      aFmt = DataFormat.INT4, bFmt = DataFormat.INT4, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 45L,
+      hint = "int4-multi-kTile-loadW1")
+  }
+
+  // W4A8 混配：B DMA 16B 半字片按 32B 对齐单读 + 顶层符号扩展成 INT8 阵列拍，
+  //   bFmtIn 重映射 INT4→INT8，MAC 走纯 INT8 双 lane 基线，无 scale 通路。
+  //   K=64 ⟹ kTile=2（aKpb=32 阵列窗口口径，多窗口轮转）。金锚 expBAddrSeq 混配
+  //   分支：窗口步进 aKpb×4/8=16B、K/aKpb 窗口 × totalN 行降序、物理读为对齐单读。
+  it should "run INT8 x INT4 mixed W4A8 M=32 N=16 K=64 loadW=1" in {
+    runIntGemm(m = 32, n = 16, k = 64,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT4, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 47L,
+      hint = "int8xint4-w4a8-loadW1")
+  }
+
+  // 非对齐 A/B 基址：读 DMA 对齐多发读 + 内部字节移位重组的端到端数据通路证明。
+  //   aBase off=3、bBase off=11 覆盖不同合并移位档；行步长 K=32B 对齐 ⟹ 每拍均
+  //   非对齐、全走 gather 慢路径。cAddr 保持 32B 对齐（errCode 10 守护不触发）。
+  it should "run INT8 gather M=32 N=16 K=32 loadW=1 with misaligned A/B bases" in {
+    runIntGemm(m = 32, n = 16, k = 32,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT8, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 46L,
+      hint = "int8-gather-misaligned-bases",
+      aBase = A_BASE + 3, bBase = B_BASE + 11)
+  }
+
+  // OS-M1（M=1、loadW=1）：B 升序直取、首行本地累加，整数金锚与 WS 同一张量语义。
+  it should "run OS-M1 INT8 M=1 N=32 K=128 loadW=1" in {
+    runIntGemm(m = 1, n = 32, k = 128,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT8, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 48L, hint = "osm1-int8", osM1 = true)
+  }
+
+  it should "run OS-M1 INT4 M=1 N=16 K=256 loadW=1" in {
+    runIntGemm(m = 1, n = 16, k = 256,
+      aFmt = DataFormat.INT4, bFmt = DataFormat.INT4, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 49L, hint = "osm1-int4", osM1 = true)
+  }
+
+  // OS + INT W4A8 + 非对齐 A 基址：混配 stretch 单读与 A gather 在 OS 升序下同时生效。
+  it should "run OS-M1 INT8 x INT4 W4A8 M=1 N=48 K=64 loadW=1 with misaligned A base" in {
+    runIntGemm(m = 1, n = 48, k = 64,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT4, cFmt = DataFormat.INT32,
+      loadWMode = true, seed = 50L, hint = "osm1-int-w4a8", aBase = A_BASE + 5, osM1 = true)
+  }
+
+
+  it should "reject INT8 K=24 with errCode 8 (K not divisible by kPerBeat=32)" in {
+    runIntErrCase(m = 32, n = 16, k = 24,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT8, cFmt = DataFormat.INT32,
+      loadWMode = false, expectedErrCode = 8,
+      hint = "int8-errK24")
+  }
+
+  // 反向混配 A=INT4 × B=INT8：K 窗口 = aKLoadNum=64 元素，B 每行窗口切片 = 64B
+  //   为超拍宽 32B 的两倍、须 push 连推 2 拍，几何不可达。K=64 过 aFmt=INT4 纯格式
+  //   K%64 检查 ⟹ 只命中反向混配臂。
+  it should "reject INT4 x INT8 reverse mix with errCode 3" in {
+    runIntErrCase(m = 32, n = 16, k = 64,
+      aFmt = DataFormat.INT4, bFmt = DataFormat.INT8, cFmt = DataFormat.INT32,
+      loadWMode = true, expectedErrCode = 3,
+      hint = "int4xint8-rev-err3")
+  }
+
+
+  it should "reject INT8 cAddr misaligned with errCode 10 (cAddr%32!=0)" in {
+    runIntErrCase(m = 32, n = 16, k = 32,
+      aFmt = DataFormat.INT8, bFmt = DataFormat.INT8, cFmt = DataFormat.INT32,
+      loadWMode = true, expectedErrCode = 10,
+      hint = "int8-errCAddrMisalign",
+      cAddr = C_BASE + 8)   // 0x200008: 8 mod 32 = 8 != 0 -> triggers errCode 10
+  }
+
+  // Shared runner: positive INT GEMM
+  private def runIntGemm(m: Int, n: Int, k: Int,
+      aFmt: DataFormat.Type, bFmt: DataFormat.Type, cFmt: DataFormat.Type,
+      loadWMode: Boolean, seed: Long, hint: String,
+      aBase: Long = A_BASE, bBase: Long = B_BASE, osM1: Boolean = false): Unit = {
+
+    val p = DebugParams(
+      m = m, n = n, k = k,
+      aFmt = aFmt, bFmt = bFmt, cFmt = cFmt,
+      loadWMode = loadWMode,
+      aMxBlkSel = 0, bMxBlkSel = 0, cMxBlkSel = 0,
+      addrModeSel = 0, rnd = 0, seed = seed,
+      strictAddr = true, maxCycles = 16000,
+      waveTarget = s"sim/int/$hint.fst", testHint = hint,
+      aBase = aBase, bBase = bBase, osM1 = osM1
+    )
+
+    val predicted = hwErrCode(p, cfg.totalN, cfg.hasMx4)
+    require(predicted.isEmpty,
+      s"[$TAG] Config should be legal but hwErrCode returned $predicted; params: ${p.banner}")
+
+    validate(p, cfg.totalN, cfg.hasMx4)
+
+    val plan = new Plan(p, cfg)
+    plan.prepare()
+
+    val totalN = cfg.totalN
+    println(s"[$TAG] Starting: M=$m N=$n K=$k aFmt=$aFmt bFmt=$bFmt cFmt=$cFmt loadW=$loadWMode")
+    println(s"[$TAG] Geometry: totalN=$totalN kTiles=${plan.aKTiles} nTiles=${plan.nTiles} " +
+      s"beatsPerRow=${plan.beatsPerRow}")
+    println(s"[$TAG] Expected beats: A=${plan.expAAddrSeq.size} B=${plan.expBAddrSeq.size} " +
+      s"C=${plan.expCAddrSeq.size} sA=${plan.expScaleAAddrSeq.size} sB=${plan.expScaleBAddrSeq.size}")
+
+    // cLog 为 (addr,data,strb) 三元组以支持 lane 级逐字节对账；sLog（scaleC）保持
+    //   二元组：scaleC 通道端口宽度 = 1 字节（rowW = cScaleRowW = totalN/2 bits，
+    //   totalN=16 ⟹ rowW=8 bits），lane 窗口在单 lane 端口上平凡退化、移位恒 0、
+    //   strb 恒 0xFF，结构上不可能出现 data/strb 错位。
+    val cLog = mutable.ArrayBuffer[WbSimCommon.CWriteBeat]()
+    val sLog = mutable.ArrayBuffer[(Long, BigInt)]()
+    val addrBad = mutable.ArrayBuffer[String]()
+    var addrBadCnt = 0
+    var cycle = 0
+    var done = false
+    var errSeen = false
+    var errCode = -1
+    var cmpMismatch = -1
+    var cmpElems = 0
+
+    try {
+      simulate(new WorkerBee(cfg)) { dut =>
+        // ---- Address check helper (collect, don't throw) ----
+        def chk(ch: String, i: Int, hw: Long, exp: Seq[Long]): Unit =
+          if (i < exp.size && hw != exp(i)) {
+            addrBadCnt += 1
+            if (addrBad.size < 16)
+              addrBad += f"$ch beat#$i hw=0x$hw%X exp=0x${exp(i)}%X delta=${hw - exp(i)}%d"
+          }
+
+        // ---- Read channel driver (memory-faithful: respond by address) ----
+        def rdCh(chan: String, cnt: Int, exp: Seq[Long], vld: => Boolean, adr: => Long,
+                 rsp: (Boolean, BigInt) => Unit, at: Long => BigInt): Int =
+          if (vld && cnt < exp.size) { val a = adr; chk(chan, cnt, a, exp); rsp(true, at(a)); cnt + 1 }
+          else { rsp(false, BigInt(0)); cnt }
+
+        def wrCh(ch: String, i: Int, exp: Seq[Long], on: Boolean, ad: => Long, da: => BigInt,
+                 ack: Boolean => Unit, log: mutable.ArrayBuffer[(Long, BigInt)]): Int =
+          if (on) { val a = ad; chk(ch, i, a, exp); log += ((a, da)); ack(true); i + 1 }
+          else { ack(false); i }
+
+        // ---- dmaC write channel driver: additionally peek wstrb so the lane-level
+        //      byte-wise audit (WbSimCommon.auditCBeatLanes) gets the strobe bits. The old
+        //      path never peeked strb, which is exactly why "strb shifted but wdata not"
+        //      stayed invisible on the TB side. ----
+        def wrChC(ch: String, i: Int, exp: Seq[Long], on: Boolean, ad: => Long, da: => BigInt,
+                  st: => BigInt, ack: Boolean => Unit,
+                  log: mutable.ArrayBuffer[WbSimCommon.CWriteBeat]): Int =
+          if (on) { val a = ad; chk(ch, i, a, exp); log += ((a, da, st)); ack(true); i + 1 }
+          else { ack(false); i }
+
+        Seq(dut.io.dmaA.rsp, dut.io.dmaB.rsp).foreach { r =>
+          r.valid.poke(false.B); r.payload.data.poke(0.U); r.payload.err.poke(false.B) }
+        Seq(dut.io.dmaScaleA.get.rsp, dut.io.dmaScaleB.get.rsp).foreach { r =>
+          r.valid.poke(false.B); r.payload.data.poke(0.U); r.payload.err.poke(false.B) }
+        Seq(dut.io.dmaC.rsp, dut.io.dmaCScale.get.rsp).foreach { r =>
+          r.valid.poke(false.B); r.payload.err.poke(false.B) }
+        Seq(dut.io.dmaA.req, dut.io.dmaB.req, dut.io.dmaC.req,
+          dut.io.dmaScaleA.get.req, dut.io.dmaScaleB.get.req,
+          dut.io.dmaCScale.get.req).foreach(_.ready.poke(true.B))
+        dut.io.resp.ready.poke(true.B)
+        dut.io.cmd.valid.poke(false.B); dut.io.cmd.bits.foreach(_.valid.poke(false.B))
+        dut.reset.poke(true.B); dut.clock.step(3); dut.reset.poke(false.B); dut.clock.step(2)
+
+        def cmd(op: QueenNativeOp.Type, r0: Int, r1: Int, d0: Long, d1: Long): Unit = {
+          transactReg(dut.clock, dut.io.cmd, dut.io.resp, op, r0, r1, BigInt(d0), BigInt(d1))
+        }
+
+        // 配置索引 0..11 紧排：M/NK/A/B/C/CONTROL/ScaleA/ScaleB/ScaleC/Bias/RqM/RqParam。
+        cmd(QueenNativeOp.WRITE2, 0x00, 0x01, m, n.toLong | (k.toLong << 16))
+        cmd(QueenNativeOp.WRITE2, 0x02, 0x03, p.aBase, p.bBase)
+        cmd(QueenNativeOp.WRITE2, 0x04, 0x05, C_BASE, p.controlWord5)
+        cmd(QueenNativeOp.WRITE2, WbSimCommon.SCALE_A_REG_ADDR, WbSimCommon.SCALE_B_REG_ADDR, SA_BASE, SB_BASE)
+        cmd(QueenNativeOp.WRITE1, WbSimCommon.SCALE_C_REG_ADDR, 0x00, SC_BASE, 0L)
+
+        println(s"[$TAG] regs: reg5(controlWord5)=0x${p.controlWord5.toHexString}")
+
+        prepareStart(dut.clock, dut.io.cmd, dut.io.resp)
+        launchStart(dut.clock, dut.io.cmd)
+
+        var aS = 0; var bS = 0; var saS = 0; var sbS = 0; var cB = 0; var csB = 0
+
+        def rdA(v: Boolean, d: BigInt): Unit = {
+          dut.io.dmaA.rsp.valid.poke(v.B); dut.io.dmaA.rsp.payload.data.poke(d.U)
+          dut.io.dmaA.rsp.payload.err.poke(false.B) }
+        def rdB(v: Boolean, d: BigInt): Unit = {
+          dut.io.dmaB.rsp.valid.poke(v.B); dut.io.dmaB.rsp.payload.data.poke(d.U)
+          dut.io.dmaB.rsp.payload.err.poke(false.B) }
+        def rdSA(v: Boolean, d: BigInt): Unit = {
+          dut.io.dmaScaleA.get.rsp.valid.poke(v.B)
+          dut.io.dmaScaleA.get.rsp.payload.data.poke(d.U)
+          dut.io.dmaScaleA.get.rsp.payload.err.poke(false.B) }
+        def rdSB(v: Boolean, d: BigInt): Unit = {
+          dut.io.dmaScaleB.get.rsp.valid.poke(v.B)
+          dut.io.dmaScaleB.get.rsp.payload.data.poke(d.U)
+          dut.io.dmaScaleB.get.rsp.payload.err.poke(false.B) }
+
+        while (!done && !errSeen && cycle < p.maxCycles) {
+          aS = rdCh("dmaA", aS, plan.expAAddrSeq,
+            dut.io.dmaA.req.valid.peek().litToBoolean,
+            dut.io.dmaA.req.payload.addr.peek().litValue.toLong, rdA, plan.beatAtA)
+          bS = rdCh("dmaB", bS, plan.expBAddrSeq,
+            dut.io.dmaB.req.valid.peek().litToBoolean,
+            dut.io.dmaB.req.payload.addr.peek().litValue.toLong, rdB, plan.beatAtB)
+          // DMA-scaleA (should be idle for INT)
+          saS = rdCh("dmaScaleA", saS, plan.expScaleAAddrSeq,
+            dut.io.dmaScaleA.get.req.valid.peek().litToBoolean,
+            dut.io.dmaScaleA.get.req.payload.addr.peek().litValue.toLong, rdSA, plan.wordAt)
+          // DMA-scaleB (should be idle for INT)
+          sbS = rdCh("dmaScaleB", sbS, plan.expScaleBAddrSeq,
+            dut.io.dmaScaleB.get.req.valid.peek().litToBoolean,
+            dut.io.dmaScaleB.get.req.payload.addr.peek().litValue.toLong, rdSB, plan.wordAt)
+          cB = wrChC("dmaC", cB, plan.expCAddrSeq,
+            dut.io.dmaC.req.valid.peek().litToBoolean,
+            dut.io.dmaC.req.payload.addr.peek().litValue.toLong,
+            dut.io.dmaC.req.payload.data.peek().litValue,
+            dut.io.dmaC.req.payload.strb.peek().litValue,
+            v => dut.io.dmaC.rsp.valid.poke(v.B), cLog)
+          // DMA-CScale write (should be idle for INT32 output)
+          csB = wrCh("dmaCScale", csB, Seq.empty,
+            dut.io.dmaCScale.get.req.valid.peek().litToBoolean,
+            dut.io.dmaCScale.get.req.payload.addr.peek().litValue.toLong,
+            dut.io.dmaCScale.get.req.payload.data.peek().litValue,
+            v => dut.io.dmaCScale.get.rsp.valid.poke(v.B), sLog)
+
+          completionPeek(dut.io.completion).foreach { case (err, code, _) =>
+            errSeen = err; errCode = code.toInt; done = !err }
+          dut.clock.step(); cycle += 1
+        }
+
+        dut.io.dmaC.rsp.valid.poke(false.B)
+        dut.io.dmaCScale.get.rsp.valid.poke(false.B)
+        dut.io.cmd.valid.poke(false.B); dut.io.cmd.bits.foreach(_.valid.poke(false.B))
+        if (errSeen) errCode = readRegister(dut.clock, dut.io.cmd, dut.io.resp, WbSimCommon.ERROR_CODE_REG_ADDR).toInt
+        if (done && !errSeen) dut.io.status.inFlight.expect(false.B)
+
+        println(s"[$TAG] Done: cycles=$cycle done=$done err=$errSeen; " +
+          s"beats A=$aS/${plan.expAAddrSeq.size} B=$bS/${plan.expBAddrSeq.size} " +
+          s"C=$cB/${plan.expCAddrSeq.size} sA=$saS sB=$sbS csC=$csB")
+
+        // ---- Golden compare: INT exact-match path ----
+        if (done && !errSeen) {
+          // 解析走 Checked 变体并同时跑 lane 级审计（addr↔strb 双向对账、未选通 lane
+          //   零填充核查、BEAT-COUNT），违规直接计入 mismatchCnt。期望拍数取金锚
+          //   plan.expCAddrSeq.size（张量语义侧推导），不取硬件实收拍数。
+          val parsed = WbSimCommon.parseDenseCWriteLogChecked(
+            cLog.toSeq, p.cFmt, m, n, totalN, cfg.cDmaExtW,
+            expBeats = Some(plan.expCAddrSeq.size), expElems = Some(m * n))
+          val hwBits = parsed.matrix
+          println(s"[$TAG] (#166 LANE) ${parsed.laneSummary}")
+          parsed.violations.take(16).foreach(v => println(s"[$TAG]   [#166 LANE] $v"))
+          // Separate element mismatch from lane violations (single unit each)
+          val laneViolations = parsed.violationCount
+          var mismatchCnt = 0
+          var maxAbsErr = 0.0
+          val details = mutable.ArrayBuffer[String]()
+          for (mm <- 0 until m; nn <- 0 until n) {
+            val ref = plan.goldenC(mm)(nn)
+            val hw = decodeElem(p.cFmt, hwBits(mm)(nn), 127)
+            val absErr = math.abs(hw - ref)
+            if (absErr > maxAbsErr) maxAbsErr = absErr
+            // INT output: exact match required (integer arithmetic, no rounding)
+            if (hw != ref) {
+              mismatchCnt += 1
+              if (details.size < 16)
+                details += f"C($mm,$nn): hw=$hw%.1f ref=$ref%.1f delta=$absErr%.1f " +
+                  f"hwBits=0x${hwBits(mm)(nn)}%X"
+            }
+          }
+          println(f"[$TAG] Compare: elemMismatch=$mismatchCnt/${m * n} laneViolations=$laneViolations maxAbsErr=$maxAbsErr%.3e")
+          details.foreach(d => println(s"[$TAG]   MISMATCH $d"))
+          cmpMismatch = mismatchCnt + laneViolations
+          cmpElems = m * n
+        }
+      }
+    } finally {
+      copyWave(SUITE, hint, p.waveTarget)
+    }
+
+    // ---- Assertions (after waveform is saved) ----
+    withClue(s"[$TAG] Should complete without IRQ_RAW error: ") {
+      errSeen should be(false)
+    }
+    withClue(s"[$TAG] Should reach IRQ_RAW.done within ${p.maxCycles} cycles: ") {
+      done should be(true)
+    }
+    withClue(s"[$TAG] Six-channel address check (semantic model vs hardware): ") {
+      addrBadCnt should be(0)
+    }
+    withClue(s"[$TAG] Scale channels must be idle for INT run: ") {
+      sLog.size should be(0)
+    }
+    addrBad.foreach(s => println(s"[$TAG]   ADDR-DIFF $s"))
+    withClue(s"[$TAG] C golden compare (zero mismatch required): ") {
+      cmpMismatch should be(0)
+    }
+  }
+
+  // Shared runner: negative case (errCode expected)
+  private def runIntErrCase(m: Int, n: Int, k: Int,
+      aFmt: DataFormat.Type, bFmt: DataFormat.Type, cFmt: DataFormat.Type,
+      loadWMode: Boolean, expectedErrCode: Int, hint: String,
+      cAddr: Long = C_BASE): Unit = {
+
+    val p = DebugParams(
+      m = m, n = n, k = k,
+      aFmt = aFmt, bFmt = bFmt, cFmt = cFmt,
+      loadWMode = loadWMode,
+      aMxBlkSel = 0, bMxBlkSel = 0, cMxBlkSel = 0,
+      addrModeSel = 0, rnd = 0, seed = 99L,
+      strictAddr = true, maxCycles = 2000,
+      waveTarget = s"sim/int/$hint.fst", testHint = hint
+    )
+
+    val predicted = hwErrCode(p, cfg.totalN, cfg.hasMx4, cAddr, cfg.cDmaExtW)
+    require(predicted == Some(expectedErrCode),
+      s"[$TAG] hwErrCode predicted $predicted but expected Some($expectedErrCode); params: ${p.banner}")
+
+    println(s"[$TAG] Negative case: M=$m N=$n K=$k aFmt=$aFmt -> expect errCode=$expectedErrCode")
+
+    var done = false
+    var errSeen = false
+    var errCode = -1
+    var cWrites = 0
+    var cycle = 0
+
+    try {
+      simulate(new WorkerBee(cfg)) { dut =>
+        Seq(dut.io.dmaA.rsp, dut.io.dmaB.rsp).foreach { r =>
+          r.valid.poke(false.B); r.payload.data.poke(0.U); r.payload.err.poke(false.B) }
+        Seq(dut.io.dmaScaleA.get.rsp, dut.io.dmaScaleB.get.rsp).foreach { r =>
+          r.valid.poke(false.B); r.payload.data.poke(0.U); r.payload.err.poke(false.B) }
+        Seq(dut.io.dmaC.rsp, dut.io.dmaCScale.get.rsp).foreach { r =>
+          r.valid.poke(false.B); r.payload.err.poke(false.B) }
+        Seq(dut.io.dmaA.req, dut.io.dmaB.req, dut.io.dmaC.req,
+          dut.io.dmaScaleA.get.req, dut.io.dmaScaleB.get.req,
+          dut.io.dmaCScale.get.req).foreach(_.ready.poke(true.B))
+        dut.io.resp.ready.poke(true.B)
+        dut.io.cmd.valid.poke(false.B); dut.io.cmd.bits.foreach(_.valid.poke(false.B))
+        dut.reset.poke(true.B); dut.clock.step(3); dut.reset.poke(false.B); dut.clock.step(2)
+
+        def cmd(op: QueenNativeOp.Type, r0: Int, r1: Int, d0: Long, d1: Long): Unit = {
+          transactReg(dut.clock, dut.io.cmd, dut.io.resp, op, r0, r1, BigInt(d0), BigInt(d1))
+        }
+
+        // 与正向运行器同一配置布局，只改变受测配置违约项。
+        cmd(QueenNativeOp.WRITE2, 0x00, 0x01, m, n.toLong | (k.toLong << 16))
+        cmd(QueenNativeOp.WRITE2, 0x02, 0x03, A_BASE, B_BASE)
+        cmd(QueenNativeOp.WRITE2, 0x04, 0x05, cAddr, p.controlWord5)
+        cmd(QueenNativeOp.WRITE2, WbSimCommon.SCALE_A_REG_ADDR, WbSimCommon.SCALE_B_REG_ADDR, SA_BASE, SB_BASE)
+        cmd(QueenNativeOp.WRITE1, WbSimCommon.SCALE_C_REG_ADDR, 0x00, SC_BASE, 0L)
+
+        prepareStart(dut.clock, dut.io.cmd, dut.io.resp)
+        launchStart(dut.clock, dut.io.cmd)
+
+        // ---- Poll for err (no data feeding; hardware should reject immediately) ----
+        while (!done && !errSeen && cycle < p.maxCycles) {
+          dut.io.dmaA.rsp.valid.poke(false.B)
+          dut.io.dmaB.rsp.valid.poke(false.B)
+          dut.io.dmaScaleA.get.rsp.valid.poke(false.B)
+          dut.io.dmaScaleB.get.rsp.valid.poke(false.B)
+          dut.io.dmaC.rsp.valid.poke(false.B)
+          dut.io.dmaCScale.get.rsp.valid.poke(false.B)
+          if (dut.io.dmaC.req.valid.peek().litToBoolean) cWrites += 1
+
+          completionPeek(dut.io.completion).foreach { case (err, code, _) =>
+            errSeen = err; errCode = code.toInt; done = !err }
+          dut.clock.step(); cycle += 1
+        }
+        dut.io.cmd.valid.poke(false.B); dut.io.cmd.bits.foreach(_.valid.poke(false.B))
+        errCode = readRegister(dut.clock, dut.io.cmd, dut.io.resp, WbSimCommon.ERROR_CODE_REG_ADDR).toInt
+        dut.io.status.inFlight.expect(false.B)
+        println(s"[$TAG] ErrCase end: cycles=$cycle err=$errSeen errCode=$errCode done=$done cWrites=$cWrites")
+      }
+    } finally {
+      copyWave(SUITE, hint, p.waveTarget)
+    }
+
+    withClue(s"[$TAG] Hardware should set IRQ_RAW error for illegal K: ") {
+      errSeen should be(true)
+    }
+    withClue(s"[$TAG] errCode should be $expectedErrCode: ") {
+      errCode should be(expectedErrCode)
+    }
+    withClue(s"[$TAG] Hardware should NOT set done for rejected config: ") {
+      done should be(false)
+    }
+    withClue(s"[$TAG] DMA-C should have zero write requests for rejected config: ") {
+      cWrites should be(0)
+    }
+  }
+}
