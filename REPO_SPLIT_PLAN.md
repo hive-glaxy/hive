@@ -195,20 +195,26 @@ cd ../workerbee && sbt "testOnly WorkerBeeRegIfSpec"   # 下游引用本地版�
 | 冒烟（CI） | `Test/compile` + 一个短套件（`testOnly`），优先选会走 Verilator/ChiselSim 路径的，保证仿真工具链被覆盖 | 每次 push / PR |
 | 全量 | `sbt test` | 打 tag 发版前手动跑一次；或 nightly 定时任务 |
 
-各仓库冒烟套件候选（按名称初选，阶段 1 实测耗时后定稿，目标单次 ≤ 10 分钟）：
+各仓库冒烟套件（阶段 1 已实测，目标单次 ≤ 10 分钟）：
 
-| 仓库 | 冒烟套件候选 | 备注 |
-|---|---|---|
-| hive-utils | 仅 `Test/compile` | 目前没有测试 |
-| queen | `QueenDsaRegIfSpec` + `QueenConfigPathSpec` | 二选一或都跑，实测后定 |
-| workerbee | `WorkerBeeRegIfSpec` | `WorkerBeeQuickSpec` 本地实测太长，不用 |
-| foragerbee | `ForagerBeeRegSpec` | 比 `ForagerBeeSpec` 全功能仿真轻 |
-| llc | `LlcTest` | 比 `LlcSimSpec` 轻 |
-| gingercat | 仅 `Test/compile` | 目前没有测试 |
-| loom | `loom.IrSpec` + `loom.CheckV2Spec` | 现有 CI 跑 `loom.*` 全量，改为子集 |
-| hive（集成仓） | 跨模块联调 spec | 待阶段 3 编写 |
+| 仓库 | 冒烟套件 | 实测 | 备注 |
+|---|---|---|---|
+| hive-utils | 仅 `Test/compile` | — | 目前没有测试 |
+| queen | `QueenDsaRegIfSpec` + `QueenConfigPathSpec` | 2.0 min / 35 用例 | |
+| workerbee | `WorkerBeeRegIfSpec` | 2.7 min / 8 用例 | `WorkerBeeQuickSpec` 本地实测太长，不用 |
+| foragerbee | `ForagerBeeRegSpec` | 1.0 min / 13 用例 | Verilator 偶发 internal fault，重跑即过，非代码问题 |
+| llc | `LlcTest` | 0.3 min / 13 用例 | |
+| gingercat | 仅 `Test/compile` | — | 目前没有测试 |
+| loom | `loom.IrSpec` + `loom.CheckV2Spec` | <0.1 min / 162 用例 | 纯 JVM，不含仿真 |
+| hive（集成仓） | 跨模块联调 spec | 待阶段 3 编写 | |
 
 本地参考：本机一次含 Verilator 构建的 7 用例套件约 4 分钟；波形用 `-DemitFst=1` 落到 `sim/`。
+
+执行记录（2026-12-29，阶段 1 完成）：
+- sbt 的 `run` / `test` 默认工作目录是仓库根目录而非工程目录，因此所有工程设置
+  `Compile / run / fork := true`，loom 另设 `Test / fork := true`（其测试按相对路径读 `examples/`、`testdata/`）。
+- Elaborate 入口的输出目录由 `src/<mod>/verilog` 改为 `verilog`（相对工程目录，拆仓后同样成立）。
+- 重构后四个模块生成的 Verilog 与基线相比只有 Chisel 源码定位注释（文件路径、行号）不同，RTL 本身零差异。
 
 ## 6. 分阶段实施
 
