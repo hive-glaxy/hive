@@ -371,3 +371,18 @@ lazy val root = (project in file("."))
 - **测试**：CI 只跑冒烟套件，全量 `sbt test` 仅在打 tag 前手动跑一次（第 5.4 节）。
 - **llc / gingercat / loom**：各自独立成仓，`hive` 暂不引用，需要时以指定版本的 sbt 依赖接入（第 4 节）。
 - **git submodule**：不使用（第 4.1 节）。
+
+## 11. 执行记录（2026-12-29）
+
+- 阶段 1（`3a3d48f`）：包结构整理 + sbt 多工程，见第 5.4 节末尾的记录。
+- 阶段 2：7 个模块仓库在 `github.com/hive-glaxy/` 下创建并推送，各自带完整历史、基线 tag `v0.1.0`
+  和首发 tag `v0.2.0`；CI（冒烟套件）全部通过，`v0.2.0` 的 7 个 artifact 已发布到 GitHub Packages。
+  执行中的修正：
+  - `sbt-github-packages` 插件找不到 token 时会让构建加载失败，各仓库 `build.sbt` 改为仅在设置了
+    `GITHUB_TOKEN` 时启用发布与 GitHub Packages 解析，否则使用本地 `~/.ivy2/local` 的 publishLocal 产物。
+  - loom 脚本的 `ROOT` 相对层级在独立仓库里为 `..`。
+  - CI 自带的 `GITHUB_TOKEN` 可以读取组织内的公开包；本地 `gh` token 需要 `read:packages` 权限
+    （`gh auth refresh -h github.com -s read:packages`）。
+- 阶段 3：`hualaodalao/HiveGlaxy` 经 REST API 转入组织并改名为 `hive-glaxy/hive`（旧地址自动重定向），
+  删除各模块源码目录，`build.sbt` 以统一版本 `0.2.0` 引用 hive-utils / queen / workerbee / foragerbee，
+  README 与 `cmd.sh` 按多仓库布局重写。跨模块联调 spec 尚未编写。
